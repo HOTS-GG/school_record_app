@@ -1,6 +1,6 @@
 use crate::commands::ai_backend::ChatMsg;
 use crate::commands::local_ai::{
-    codex_args, codex_prompt, codex_rejected_options, decode_utf8, flatten_messages, parse_claude_auth, parse_claude_output,
+    codex_args, codex_prompt, codex_rejected_options, decode_utf8, install_guide, flatten_messages, parse_claude_auth, parse_claude_output,
     parse_codex_events, parse_codex_models, parse_version, LocalAi,
 };
 
@@ -206,19 +206,37 @@ fn test_codex_rejected_options_detects_only_option_errors() {
     assert!(!codex_rejected_options(""));
 }
 
+// ── 설치 안내 ─────────────────────────────────────────────
+
+#[test]
+fn test_install_guide_points_to_official_sources_only() {
+    for kind in [LocalAi::Claude, LocalAi::Codex] {
+        let guide = install_guide(kind);
+        assert_eq!(guide.provider, kind.id());
+        assert!(["windows", "macos", "linux"].contains(&guide.os.as_str()));
+        // 선생님이 그대로 붙여 넣을 명령이라 한글·전각 문자가 섞이면 안 된다
+        assert!(guide.command.is_ascii());
+        let official = match kind {
+            LocalAi::Claude => "https://claude.ai/install.",
+            LocalAi::Codex => "https://chatgpt.com/codex/install.",
+        };
+        assert!(guide.command.contains(official), "{}", guide.command);
+        assert!(guide.page_url.starts_with("https://"));
+    }
+}
+
 // ── 실물 시험 (평소에는 건너뜀) ────────────────────────────
-// 실제 CLI를 내려받고 로그인된 계정으로 호출한다. 네트워크와 구독 사용량이 들므로
+// 이 컴퓨터에 설치·로그인된 CLI를 실제로 호출한다. 네트워크와 구독 사용량이 들므로
 // `cargo test live_ -- --ignored --nocapture --test-threads=1` 로만 돌린다.
 
 mod live {
     use crate::commands::ai_backend::ChatMsg;
     use crate::commands::local_ai::{
-        catalog_of, chat, find_exe, install, status_of, summarize_pdf_with_claude, LocalAi,
+        catalog_of, chat, find_exe, status_of, summarize_pdf_with_claude, LocalAi,
     };
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// 앱이 쓰는 폴더와 같은 곳 — 시험에서 받은 파일을 앱이 그대로 쓴다
+    /// 앱이 쓰는 폴더와 같은 곳 (요청마다 작업 폴더를 여기 아래에 만든다)
     fn root() -> PathBuf {
         let dir = match std::env::var_os("LOCAL_AI_LIVE_ROOT") {
             Some(p) => PathBuf::from(p),
@@ -234,38 +252,12 @@ mod live {
         std::env::var(name).ok().filter(|v| !v.is_empty())
     }
 
-    async fn install_and_report(kind: LocalAi) {
-        let root = root();
-        let last = AtomicU64::new(0);
-        let progress = move |stage: &str, downloaded: u64, total: u64| {
-            let mb = downloaded / (20 * 1024 * 1024);
-            if stage != "downloading" || last.swap(mb, Ordering::SeqCst) != mb {
-                println!("[{stage}] {downloaded} / {total}");
-            }
-        };
-        install(kind, &root, &progress).await.expect("install");
-        println!("exe = {:?}", find_exe(kind, &root));
-        println!("{:#?}", status_of(kind, &root).await);
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn live_install_claude() {
-        install_and_report(LocalAi::Claude).await;
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn live_install_codex() {
-        install_and_report(LocalAi::Codex).await;
-    }
-
     #[tokio::test]
     #[ignore]
     async fn live_status() {
         let root = root();
         for kind in [LocalAi::Claude, LocalAi::Codex] {
-            println!("exe = {:?}", find_exe(kind, &root));
+            println!("exe = {:?}", find_exe(kind));
             println!("{:#?}", status_of(kind, &root).await);
             let catalog = catalog_of(kind, &root).await;
             println!("catalog live={} efforts={:?}", catalog.live, catalog.efforts);
@@ -277,7 +269,7 @@ mod live {
 
     async fn chat_once(kind: LocalAi) {
         let root = root();
-        let exe = find_exe(kind, &root).expect("not installed");
+        let exe = find_exe(kind).expect("not installed");
         let system = "당신은 고등학교 교사의 학교생활기록부 작성을 돕는 조수다. \
                       결과 문장만 출력한다. 문장은 '~함.', '~임.'처럼 명사형으로 끝낸다.";
         let messages = vec![ChatMsg::user(
@@ -312,7 +304,7 @@ mod live {
     #[ignore]
     async fn live_pdf_claude() {
         let root = root();
-        let exe = find_exe(LocalAi::Claude, &root).expect("not installed");
+        let exe = find_exe(LocalAi::Claude).expect("not installed");
         let pdf = PathBuf::from(std::env::var_os("LIVE_PDF").expect("LIVE_PDF"));
         let out = summarize_pdf_with_claude(
             &exe,

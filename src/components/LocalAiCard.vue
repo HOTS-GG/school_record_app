@@ -1,6 +1,6 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
-import { Check, Download, LogIn, RefreshCw, Loader2, FlaskConical } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Check, Copy, ExternalLink, LogIn, RefreshCw, Loader2, FlaskConical } from 'lucide-vue-next'
 import { EFFORT_INFO, PROVIDER_INFO, useLocalAiStore } from '../stores/localAi'
 
 const props = defineProps({
@@ -15,15 +15,34 @@ const s = computed(() => store.state[props.provider])
 const status = computed(() => s.value.status)
 const ready = computed(() => store.isReady(props.provider))
 
-const DOWNLOAD_HINT = {
-  claude: '처음 한 번, 약 300MB를 내려받아 설치합니다.',
-  codex:  '처음 한 번, 약 130MB를 내려받아 설치합니다.',
+// 실제로 실행되는 공식 프로그램 (이 앱이 만들거나 배포하는 것이 아니다)
+const PROGRAM = {
+  claude: { name: 'Claude Code', maker: 'Anthropic', account: 'Claude', plan: 'Claude 유료 구독(Pro · Max 등)' },
+  codex:  { name: 'Codex CLI',   maker: 'OpenAI',    account: 'ChatGPT', plan: 'ChatGPT 유료 구독(Plus · Pro 등)' },
 }
+const program = computed(() => PROGRAM[props.provider])
+
+const INSTALL_POLL_MS = 4000
+let installPoll = null
 
 onMounted(async () => {
   await store.loadSelection(props.provider)
+  await store.loadGuide(props.provider)
   await store.refresh(props.provider)
   await store.loadCatalog(props.provider)
+
+  // 선생님이 설치를 마치면 저절로 알아채도록, 설치 전일 때만 가볍게 살핀다
+  installPoll = setInterval(() => {
+    if (!status.value?.installed && s.value.phase !== 'login') {
+      store.refresh(props.provider, { silent: true })
+    }
+  }, INSTALL_POLL_MS)
+})
+
+onBeforeUnmount(() => {
+  clearInterval(installPoll)
+  clearTimeout(flashTimer)
+  clearTimeout(copyTimer)
 })
 
 // 연결이 끝나면 그 계정이 쓸 수 있는 모델 목록을 다시 받는다
@@ -31,43 +50,54 @@ watch(ready, (now, before) => {
   if (now && !before) store.loadCatalog(props.provider)
 })
 
-// ── 진행 표시 ────────────────────────────────────────────
-const percent = computed(() => {
-  const p = s.value.progress
-  return p?.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0
+// ── 설치 안내 ────────────────────────────────────────────
+const guide = computed(() => s.value.guide)
+const showGuide = ref(false)
+const guideVisible = computed(() =>
+    s.value.phase !== 'login' && s.value.phase !== 'unknown' && (!status.value?.installed || showGuide.value))
+
+// 운영체제에 따라 여는 창과 붙여 넣는 방법이 다르다
+const guideSteps = computed(() => {
+  const win = (guide.value?.os ?? 'windows') === 'windows'
+  const shell = win ? 'PowerShell' : '터미널'
+  return [
+    {
+      text: win
+          ? '키보드의 Windows 키를 누르고 powershell 이라고 입력한 뒤, 목록에 나오는 「Windows PowerShell」을 엽니다. 관리자 권한은 필요 없습니다.'
+          : '⌘ + Space를 눌러 Spotlight를 열고 「터미널」을 입력해 엽니다.',
+    },
+    {
+      text: win
+          ? '아래 명령을 복사해 PowerShell 창에 붙여 넣고 Enter를 누릅니다. 창 안에서 마우스 오른쪽 버튼을 누르면 붙여 넣어집니다.'
+          : '아래 명령을 복사해 터미널 창에 붙여 넣고(⌘ + V) Enter를 누릅니다.',
+      command: true,
+    },
+    { text: `글자가 올라가다 멈추고 설치가 끝났다는 안내가 나올 때까지 기다립니다. 보통 1~3분 걸립니다. 끝나면 ${shell} 창은 닫아도 됩니다.` },
+    { text: '위의 「프로그램」 표시가 저절로 「설치됨」으로 바뀝니다. 1분이 지나도 그대로면 아래 [다시 확인]을 누르세요.' },
+    { text: `[로그인하기] 단추가 나타나면 눌러서, 브라우저에서 ${program.value.account} 계정으로 로그인합니다.` },
+  ]
 })
 
-const progressLabel = computed(() => {
-  const p = s.value.progress
-  const mb = (n) => Math.round(n / 1024 / 1024)
-  switch (p?.stage) {
-    case 'downloading':
-      return p.total > 0
-          ? `내려받는 중… ${percent.value}% (${mb(p.downloaded)} / ${mb(p.total)} MB)`
-          : `내려받는 중… ${mb(p.downloaded)} MB`
-    case 'verifying':  return '내려받은 파일을 확인하는 중…'
-    case 'installing': return '설치하는 중… 잠시만 기다려 주세요.'
-    default:           return '최신 버전을 확인하는 중…'
+const copied = ref(false)
+let copyTimer = null
+
+async function copyCommand() {
+  if (!guide.value) return
+  try {
+    await navigator.clipboard.writeText(guide.value.command)
+    copied.value = true
+    clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => { copied.value = false }, 1800)
+  } catch (e) {
+    s.value.error = `복사하지 못했습니다. 명령을 직접 드래그해 복사해 주세요. (${e})`
   }
-})
+}
 
-// 연결이 끝나면 곧바로 이 방식을 쓰도록 바꾼다 — 버튼 한 번으로 끝나야 한다
+// 로그인이 끝나면 곧바로 이 방식을 쓰도록 바꾼다
 async function connect() {
   await store.connect(props.provider)
   if (store.isReady(props.provider) && !props.active) emit('select')
 }
-
-function reinstall() {
-  store.install(props.provider).catch((e) => {
-    s.value.error = String(e)
-    s.value.phase = 'error'
-  })
-}
-
-const connectLabel = computed(() => {
-  if (!status.value?.installed) return '연결하기'
-  return '로그인하기'
-})
 
 // ── 모델 · 노력 ──────────────────────────────────────────
 const models = computed(() => s.value.catalog?.models ?? [])
@@ -149,43 +179,69 @@ const testSummary = computed(() => {
       </li>
     </ol>
 
-    <!-- 설치 진행 -->
-    <div v-if="s.phase === 'installing'" class="lai-box">
-      <div class="lai-bar">
-        <div
-            class="lai-bar-fill"
-            :class="{ 'lai-bar-fill--pulse': s.progress?.stage !== 'downloading' || !s.progress?.total }"
-            :style="{ width: (s.progress?.stage === 'downloading' && s.progress?.total) ? percent + '%' : '100%' }"
-        />
-      </div>
-      <p class="lai-box-text">{{ progressLabel }}</p>
-    </div>
-
     <!-- 로그인 대기 -->
-    <div v-else-if="s.phase === 'login'" class="lai-box">
+    <div v-if="s.phase === 'login'" class="lai-box">
       <p class="lai-box-title"><Loader2 :size="15" class="lai-spin"/> 로그인을 기다리는 중…</p>
       <p class="lai-box-text">
-        브라우저가 열리면 {{ info.name }} 계정으로 로그인해 주세요.
+        브라우저가 열리면 {{ program.account }} 계정으로 로그인해 주세요.
         함께 뜬 검은 창은 로그인이 끝나면 저절로 닫힙니다. 브라우저가 열리지 않으면 그 창에 나온 주소를 여세요.
       </p>
       <button class="lai-link" @click="store.cancelLogin(provider)">기다리기 그만두기</button>
     </div>
 
-    <!-- 아직 연결 전 -->
-    <div v-else-if="!ready" class="lai-connect">
+    <!-- 설치 전 -->
+    <p v-else-if="!status?.installed && active && s.phase !== 'unknown'" class="lai-warn">
+      아직 {{ program.name }}가 설치되지 않아 AI 기능을 쓸 수 없습니다. 아래 순서대로 설치해 주세요.
+    </p>
+
+    <!-- 설치됨, 로그인 전 -->
+    <div v-else-if="status?.installed && !ready" class="lai-connect">
       <button class="lai-connect-btn" :disabled="s.phase === 'checking'" @click="connect">
-        <component :is="status?.installed ? LogIn : Download" :size="17"/>
-        {{ connectLabel }}
+        <LogIn :size="17"/> 로그인하기
       </button>
-      <p v-if="active" class="lai-warn">아직 연결되지 않아 AI 기능을 쓸 수 없습니다. 위 버튼을 눌러 주세요.</p>
-      <p class="lai-connect-hint">
-        <template v-if="!status?.installed">{{ DOWNLOAD_HINT[provider] }} 그다음 브라우저에서 로그인만 하면 됩니다.</template>
-        <template v-else>브라우저가 열리면 로그인만 하면 됩니다.</template>
+      <p v-if="active" class="lai-warn">아직 로그인하지 않아 AI 기능을 쓸 수 없습니다. 위 단추를 눌러 주세요.</p>
+      <p class="lai-connect-hint">브라우저가 열리면 {{ program.account }} 계정으로 로그인만 하면 됩니다.</p>
+    </div>
+
+    <!-- 설치 방법 안내: 이 앱은 프로그램을 내려받거나 설치하지 않는다 -->
+    <div v-if="guideVisible" class="lai-guide">
+      <p class="lai-guide-title">{{ program.name }} 설치 방법</p>
+      <p class="lai-guide-lead">
+        {{ program.name }}는 {{ program.maker }}가 배포하는 공식 프로그램입니다.
+        생기부ON이 대신 설치하지 않으므로, 아래 순서대로 한 번만 직접 설치해 주세요.
       </p>
+      <ol class="lai-guide-steps">
+        <li v-for="(step, i) in guideSteps" :key="i" class="lai-guide-step">
+          <span class="lai-guide-num">{{ i + 1 }}</span>
+          <div class="lai-guide-body">
+            <span>{{ step.text }}</span>
+            <div v-if="step.command && guide" class="lai-cmd">
+              <code class="lai-cmd-text">{{ guide.command }}</code>
+              <button class="lai-cmd-copy" @click="copyCommand">
+                <Check v-if="copied" :size="13"/><Copy v-else :size="13"/>
+                {{ copied ? '복사됨' : '복사' }}
+              </button>
+            </div>
+          </div>
+        </li>
+      </ol>
+      <ul class="lai-guide-notes">
+        <li>{{ program.plan }}이 있어야 쓸 수 있습니다.</li>
+        <li>설치했는데도 「설치됨」으로 바뀌지 않으면 생기부ON을 껐다 켠 뒤 다시 확인해 주세요.</li>
+        <li>학교 PC의 보안 프로그램이 설치를 막으면 정보 담당 선생님께 문의하거나 OpenRouter 방식을 쓰세요.</li>
+      </ul>
+      <div class="lai-guide-actions">
+        <button class="lai-guide-btn" @click="store.refresh(provider)">
+          <RefreshCw :size="13" :class="{ 'lai-spin': s.phase === 'checking' }"/> 다시 확인
+        </button>
+        <button class="lai-guide-btn" @click="store.openGuidePage(provider)">
+          <ExternalLink :size="13"/> 공식 설치 안내 열기
+        </button>
+      </div>
     </div>
 
     <!-- 연결됨: 모델 · 노력 -->
-    <template v-else>
+    <template v-if="ready && s.phase !== 'login'">
       <div class="lai-group">
         <div class="lai-group-head">
           <span class="lai-group-title">모델</span>
@@ -257,9 +313,9 @@ const testSummary = computed(() => {
     <p v-if="s.error" class="lai-error">{{ s.error }}</p>
 
     <!-- 관리 -->
-    <footer v-if="status?.installed && s.phase !== 'installing' && s.phase !== 'login'" class="lai-foot">
+    <footer v-if="status?.installed && s.phase !== 'login'" class="lai-foot">
       <button class="lai-link" @click="store.refresh(provider)"><RefreshCw :size="12"/> 상태 새로 고침</button>
-      <button class="lai-link" @click="reinstall">최신 버전으로 다시 설치</button>
+      <button class="lai-link" @click="showGuide = !showGuide">{{ showGuide ? '설치 방법 닫기' : '설치 방법 보기' }}</button>
       <button v-if="status?.logged_in" class="lai-link" @click="store.logout(provider)">로그아웃</button>
     </footer>
   </section>
@@ -413,22 +469,6 @@ const testSummary = computed(() => {
 
 .lai-box-text { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--tx-3); }
 
-.lai-bar { height: 8px; border-radius: 999px; background-color: var(--bg-hover); overflow: hidden; }
-
-.lai-bar-fill {
-  height: 100%;
-  border-radius: 999px;
-  background-color: var(--accent-hex);
-  transition: width 0.25s;
-}
-
-.lai-bar-fill--pulse { animation: lai-pulse 1.2s ease-in-out infinite; }
-
-@keyframes lai-pulse {
-  0%, 100% { opacity: 0.4; }
-  50% { opacity: 1; }
-}
-
 .lai-spin { animation: lai-spin 0.9s linear infinite; }
 
 @keyframes lai-spin { to { transform: rotate(360deg); } }
@@ -467,6 +507,123 @@ const testSummary = computed(() => {
 }
 
 .lai-connect-hint { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--tx-4); text-align: center; }
+
+/* 설치 방법 안내 */
+.lai-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  background-color: var(--bg-1);
+  border: 1px solid var(--bd-1);
+}
+
+.lai-guide-title { margin: 0; font-size: 14px; font-weight: 700; color: var(--tx-1); }
+.lai-guide-lead { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--tx-3); }
+
+.lai-guide-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lai-guide-step { display: flex; gap: 10px; }
+
+.lai-guide-num {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  border-radius: 50%;
+  background-color: var(--accent-hex);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.lai-guide-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--tx-2);
+}
+
+.lai-cmd {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  background-color: var(--bg-2);
+  border: 1px solid var(--bd-2);
+}
+
+.lai-cmd-text {
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--tx-1);
+  word-break: break-all;
+  user-select: all;
+}
+
+.lai-cmd-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 6px 12px;
+  border: none;
+  border-radius: 7px;
+  background-color: var(--accent-hex);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lai-cmd-copy:hover { background-color: var(--accent-hex-hover); }
+
+.lai-guide-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 10px 0 0 16px;
+  border-top: 1px solid var(--bd-1);
+  list-style: disc;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--tx-4);
+}
+
+.lai-guide-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.lai-guide-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border: 1px solid var(--bd-2);
+  border-radius: 8px;
+  background: none;
+  color: var(--tx-2);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.lai-guide-btn:hover { background-color: var(--bg-hover); }
 
 /* 모델 · 노력 */
 .lai-group { display: flex; flex-direction: column; gap: 8px; }

@@ -23,7 +23,7 @@ pub use chat::*;
 pub use config::*;
 pub use crypto::*;
 pub use file::*;
-pub use local_ai::{local_ai_install, local_ai_login, local_ai_logout, local_ai_models, local_ai_status, local_ai_test};
+pub use local_ai::{local_ai_install_guide, local_ai_login, local_ai_logout, local_ai_models, local_ai_status, local_ai_test};
 pub use project::*;
 pub use record::*;
 pub use replace::*;

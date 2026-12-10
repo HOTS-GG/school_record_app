@@ -133,7 +133,7 @@ fn main() {
             get_install_kind,
             // 로컬 AI (Claude / ChatGPT 구독 로그인)
             local_ai_status,
-            local_ai_install,
+            local_ai_install_guide,
             local_ai_login,
             local_ai_logout,
             local_ai_models,

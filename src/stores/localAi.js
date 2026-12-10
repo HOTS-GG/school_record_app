@@ -1,7 +1,7 @@
 import { acceptHMRUpdate, defineStore } from 'pinia'
 import { reactive, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { openUrl } from '@tauri-apps/plugin-opener'
 
 // 연결 방식: OpenRouter(API 키) 또는 내 컴퓨터의 Claude · ChatGPT(구독 로그인)
 export const PROVIDERS = ['openrouter', 'claude', 'codex']
@@ -9,8 +9,8 @@ export const LOCAL_PROVIDERS = ['claude', 'codex']
 
 export const PROVIDER_INFO = {
   openrouter: { name: 'OpenRouter', tagline: 'API 키 · 종량제', mark: 'OR' },
-  claude:     { name: 'Claude',     tagline: '구독 계정 로그인', mark: 'C' },
-  codex:      { name: 'ChatGPT',    tagline: '구독 계정 로그인', mark: 'G' },
+  claude:     { name: 'Claude',     tagline: 'Claude Code 사용', mark: 'C' },
+  codex:      { name: 'ChatGPT',    tagline: 'Codex CLI 사용', mark: 'G' },
 }
 
 // 노력 수준 표시 이름과 설명 (CLI가 쓰는 값 → 화면 문구)
@@ -30,10 +30,10 @@ const LOGIN_TIMEOUT_MS = 10 * 60 * 1000
 
 function emptyState() {
   return {
-    // 'unknown' | 'checking' | 'idle' | 'installing' | 'login' | 'error'
+    // 'unknown' | 'checking' | 'idle' | 'login' | 'error'
     phase: 'unknown',
     status: null,          // { installed, version, logged_in, account, detail }
-    progress: null,        // { stage, downloaded, total }
+    guide: null,           // { os, command, page_url } — 공식 설치 명령과 안내 페이지
     error: '',
     catalog: null,         // { models, efforts, live }
     model: 'default',
@@ -51,17 +51,6 @@ export const useLocalAiStore = defineStore('localAi', () => {
 
   // 로그인 대기 취소용 (provider → 세대 번호)
   const loginRun = { claude: 0, codex: 0 }
-  let listening = false
-
-  async function ensureListener() {
-    if (listening) return
-    listening = true
-    await listen('local-ai-progress', (ev) => {
-      const p = ev.payload
-      const s = state[p?.provider]
-      if (s) s.progress = { stage: p.stage, downloaded: p.downloaded, total: p.total }
-    })
-  }
 
   // ── 연결 방식 ────────────────────────────────────────────
   async function loadProvider() {
@@ -83,19 +72,45 @@ export const useLocalAiStore = defineStore('localAi', () => {
     return !!(st?.installed && st?.logged_in)
   }
 
-  async function refresh(p) {
+  // silent: 설치가 끝났는지 주기적으로 살필 때 — 화면을 '확인 중'으로 깜빡이지 않는다
+  async function refresh(p, { silent = false } = {}) {
     const s = state[p]
-    if (s.phase === 'installing' || s.phase === 'login') return s.status
-    s.phase = 'checking'
+    if (s.phase === 'login') return s.status
+    if (!silent) s.phase = 'checking'
     try {
       s.status = await invoke('local_ai_status', { provider: p })
-      s.phase = 'idle'
-      s.error = ''
+      if (!silent || s.phase === 'unknown') s.phase = 'idle'
+      if (!silent) s.error = ''
     } catch (e) {
-      s.phase = 'error'
-      s.error = String(e)
+      if (!silent) {
+        s.phase = 'error'
+        s.error = String(e)
+      }
     }
     return s.status
+  }
+
+  // ── 설치 안내 ────────────────────────────────────────────
+  // 이 앱은 프로그램을 내려받거나 설치하지 않는다. 공식 설치 방법을 보여 주기만 한다.
+  async function loadGuide(p) {
+    const s = state[p]
+    if (s.guide) return s.guide
+    try {
+      s.guide = await invoke('local_ai_install_guide', { provider: p })
+    } catch (e) {
+      s.error = String(e)
+    }
+    return s.guide
+  }
+
+  async function openGuidePage(p) {
+    const guide = await loadGuide(p)
+    if (!guide) return
+    try {
+      await openUrl(guide.page_url)
+    } catch (e) {
+      state[p].error = `안내 페이지를 열 수 없습니다: ${e}`
+    }
   }
 
   async function loadSelection(p) {
@@ -142,17 +157,18 @@ export const useLocalAiStore = defineStore('localAi', () => {
     return list
   }
 
-  // ── 연결하기: 설치 → 로그인 → 준비 완료 ───────────────────
+  // ── 로그인 ───────────────────────────────────────────────
+  // 설치는 선생님이 직접 한다. 설치된 프로그램의 공식 로그인 창을 열고 끝나기를 기다린다.
   async function connect(p) {
     const s = state[p]
-    if (s.phase === 'installing' || s.phase === 'login') return
-    await ensureListener()
+    if (s.phase === 'login') return
     s.error = ''
     try {
-      let st = await invoke('local_ai_status', { provider: p })
+      const st = await invoke('local_ai_status', { provider: p })
       s.status = st
       if (!st.installed) {
-        st = await install(p)
+        s.phase = 'idle'
+        return
       }
       if (!st.logged_in) {
         await login(p)
@@ -163,22 +179,6 @@ export const useLocalAiStore = defineStore('localAi', () => {
     } catch (e) {
       s.phase = 'error'
       s.error = String(e)
-    }
-  }
-
-  async function install(p) {
-    const s = state[p]
-    await ensureListener()
-    s.phase = 'installing'
-    s.progress = { stage: 'checking', downloaded: 0, total: 0 }
-    s.error = ''
-    try {
-      s.status = await invoke('local_ai_install', { provider: p })
-      s.phase = 'idle'
-      return s.status
-    } finally {
-      s.progress = null
-      if (s.phase === 'installing') s.phase = 'idle'
     }
   }
 
@@ -202,7 +202,7 @@ export const useLocalAiStore = defineStore('localAi', () => {
     }
     if (loginRun[p] === run) {
       s.phase = 'error'
-      s.error = '로그인을 기다리다 시간이 지났습니다. 다시 [연결하기]를 눌러 주세요.'
+      s.error = '로그인을 기다리다 시간이 지났습니다. 다시 [로그인하기]를 눌러 주세요.'
     }
   }
 
@@ -253,7 +253,8 @@ export const useLocalAiStore = defineStore('localAi', () => {
     provider, providerLoaded, state,
     loadProvider, setProvider,
     isReady, refresh, loadSelection, loadCatalog, setModel, setEffort, effortsFor,
-    connect, install, login, cancelLogin, logout, test, describeActive,
+    loadGuide, openGuidePage,
+    connect, login, cancelLogin, logout, test, describeActive,
   }
 })
 

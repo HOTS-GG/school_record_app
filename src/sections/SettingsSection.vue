@@ -433,6 +433,11 @@ function flash(target, msg) {
       <LocalAiCard provider="codex" :active="localAi.provider === 'codex'" @select="selectProvider('codex')"/>
       </div>
 
+      <p class="provider-note">
+        Claude · ChatGPT 방식은 선생님 PC에 직접 설치한 공식 프로그램(Claude Code · Codex CLI)을 선생님 본인 계정으로 실행합니다.
+        생기부ON은 이 프로그램들을 만들거나 배포하지 않으며, 로그인 정보를 읽거나 저장하지 않습니다. Anthropic · OpenAI와는 제휴 관계가 없습니다.
+      </p>
+
       <div class="section-head">
         <span class="section-title">작성 · 화면</span>
       </div>
@@ -706,6 +711,13 @@ function flash(target, msg) {
   border-color: var(--accent-hex);
   background-color: var(--accent-hex);
   color: #fff;
+}
+
+.provider-note {
+  margin: -6px 2px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--tx-4);
 }
 
 .sub-title { font-size: 12.5px; font-weight: 700; color: var(--tx-3); letter-spacing: 0.02em; }

@@ -6,38 +6,24 @@
 //!   UTF-8 파일로만 전달하고, 파일 이름도 상대 경로의 ASCII 이름만 쓴다.
 //! - CLI 출력은 바이트로 받아 UTF-8로 엄격하게 해석한다. 깨진 글자로 바꿔 넘기지 않고 오류로 알린다.
 
-use futures_util::StreamExt;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::ai_backend::{ChatMsg, ChatOutput};
 
-const CLAUDE_DOWNLOAD_BASE: &str = "https://downloads.claude.ai/claude-code-releases";
-const CODEX_RELEASE_API: &str = "https://api.github.com/repos/openai/codex/releases/latest";
-const CODEX_RELEASE_DOWNLOAD: &str = "https://github.com/openai/codex/releases/latest/download";
-const HTTP_USER_AGENT: &str = "school-record-app";
-
-const PROGRESS_EVENT: &str = "local-ai-progress";
-
 /// 생성 1회 제한 시간 — 높은 노력 수준은 수 분이 걸릴 수 있다
 const CHAT_TIMEOUT: Duration = Duration::from_secs(600);
 const QUICK_TIMEOUT: Duration = Duration::from_secs(20);
-const INSTALL_STEP_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-
-static INSTALLING_CLAUDE: AtomicBool = AtomicBool::new(false);
-static INSTALLING_CODEX: AtomicBool = AtomicBool::new(false);
 
 // ── 종류 ─────────────────────────────────────────────────────
 
@@ -79,13 +65,6 @@ impl LocalAi {
             (Self::Codex, false) => "codex",
         }
     }
-
-    fn install_flag(self) -> &'static AtomicBool {
-        match self {
-            Self::Claude => &INSTALLING_CLAUDE,
-            Self::Codex => &INSTALLING_CODEX,
-        }
-    }
 }
 
 // ── 경로 ─────────────────────────────────────────────────────
@@ -112,24 +91,45 @@ fn find_on_path(exe_name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// 실행 파일 위치. npm이 만든 `.cmd` 래퍼는 쓰지 않는다 — cmd.exe를 거치면 코드페이지 문제가 생긴다.
-pub fn find_exe(kind: LocalAi, root: &Path) -> Option<PathBuf> {
-    let name = kind.exe_name();
-    let mut candidates: Vec<PathBuf> = Vec::new();
+/// 공식 설치 프로그램이 실행 파일을 두는 자리.
+/// 앱이 켜진 뒤에 설치하면 PATH가 아직 갱신되지 않았을 수 있어 이 자리들을 먼저 본다.
+fn default_install_dirs(kind: LocalAi) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let home = home_dir();
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     match kind {
         LocalAi::Claude => {
-            // 공식 설치 위치
-            if let Some(home) = home_dir() {
-                candidates.push(home.join(".local").join("bin").join(name));
+            if let Some(home) = &home {
+                dirs.push(home.join(".local").join("bin"));
             }
         }
         LocalAi::Codex => {
-            // 이 앱이 내려받아 둔 위치
-            candidates.push(root.join("codex").join(name));
+            if cfg!(windows) {
+                if let Some(base) = &local_app_data {
+                    dirs.push(base.join("Programs").join("OpenAI").join("Codex").join("bin"));
+                }
+            }
+            if let Some(home) = &home {
+                dirs.push(home.join(".local").join("bin"));
+            }
         }
     }
-    candidates
+    // WinGet으로 설치했을 때
+    if cfg!(windows) {
+        if let Some(base) = &local_app_data {
+            dirs.push(base.join("Microsoft").join("WinGet").join("Links"));
+        }
+    }
+    dirs
+}
+
+/// 사용자가 직접 설치한 실행 파일 위치. 이 앱은 CLI를 내려받거나 설치하지 않는다.
+/// npm이 만든 `.cmd` 래퍼는 쓰지 않는다 — cmd.exe를 거치면 코드페이지 문제가 생긴다.
+pub fn find_exe(kind: LocalAi) -> Option<PathBuf> {
+    let name = kind.exe_name();
+    default_install_dirs(kind)
         .into_iter()
+        .map(|dir| dir.join(name))
         .find(|p| p.is_file())
         .or_else(|| find_on_path(name))
 }
@@ -662,7 +662,6 @@ pub struct LocalAiStatus {
     pub account: Option<String>,
     /// 구독 종류 등 부가 정보
     pub detail: Option<String>,
-    pub installing: bool,
 }
 
 async fn read_version(exe: &Path, cwd: &Path) -> Option<String> {
@@ -685,7 +684,6 @@ pub fn parse_claude_auth(stdout: &str) -> (bool, Option<String>, Option<String>)
 }
 
 pub async fn status_of(kind: LocalAi, root: &Path) -> LocalAiStatus {
-    let installing = kind.install_flag().load(Ordering::SeqCst);
     let mut status = LocalAiStatus {
         provider: kind.id().to_string(),
         installed: false,
@@ -693,9 +691,8 @@ pub async fn status_of(kind: LocalAi, root: &Path) -> LocalAiStatus {
         logged_in: false,
         account: None,
         detail: None,
-        installing,
     };
-    let Some(exe) = find_exe(kind, root) else { return status };
+    let Some(exe) = find_exe(kind) else { return status };
     status.installed = true;
     status.version = read_version(&exe, root).await;
 
@@ -730,269 +727,52 @@ pub async fn status_of(kind: LocalAi, root: &Path) -> LocalAiStatus {
     status
 }
 
-// ── 설치 ─────────────────────────────────────────────────────
+// ── 설치 안내 ────────────────────────────────────────────────
+// 이 앱은 CLI를 내려받거나 설치하지 않는다. 선생님이 공식 설치 명령을 직접 실행하고,
+// 앱은 그렇게 설치된 프로그램을 찾아 쓰기만 한다.
 
-#[derive(Serialize, Clone)]
-struct Progress<'a> {
-    provider: &'a str,
-    /// checking | downloading | verifying | installing | done
-    stage: &'a str,
-    downloaded: u64,
-    total: u64,
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct InstallGuide {
+    pub provider: String,
+    /// windows | macos | linux — 화면이 어느 창(PowerShell · 터미널)을 안내할지 고른다
+    pub os: String,
+    /// 공식 문서에 나온 설치 명령 그대로
+    pub command: String,
+    /// 공식 설치 안내 페이지
+    pub page_url: String,
 }
 
-/// 설치 진행 알림 (단계, 받은 바이트, 전체 바이트). 화면 없이도 설치를 돌릴 수 있게 함수로 받는다.
-pub type ProgressFn<'a> = &'a (dyn Fn(&str, u64, u64) + Send + Sync);
-
-fn emit_progress(app: &AppHandle, kind: LocalAi, stage: &str, downloaded: u64, total: u64) {
-    let _ = app.emit(
-        PROGRESS_EVENT,
-        Progress { provider: kind.id(), stage, downloaded, total },
-    );
-}
-
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent(HTTP_USER_AGENT)
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("네트워크를 준비할 수 없습니다: {e}"))
-}
-
-/// 내려받으면서 SHA-256을 계산한다. 끝까지 받은 뒤에만 최종 이름으로 바꾼다.
-async fn download_file(
-    progress: ProgressFn<'_>,
-    client: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    expected_sha256: Option<&str>,
-) -> Result<(), String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("내려받기에 실패했습니다. 인터넷 연결을 확인해 주세요. ({e})"))?;
-    if !resp.status().is_success() {
-        return Err(format!("내려받기에 실패했습니다 (서버 응답 {}).", resp.status()));
-    }
-    let total = resp.content_length().unwrap_or(0);
-
-    let part = dest.with_extension("part");
-    let mut file = tokio::fs::File::create(&part)
-        .await
-        .map_err(|e| format!("파일을 만들 수 없습니다: {e}"))?;
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut last_emit: u64 = 0;
-    let mut stream = resp.bytes_stream();
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("내려받는 중 연결이 끊겼습니다: {e}"))?;
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("파일을 쓸 수 없습니다 (디스크 공간을 확인해 주세요): {e}"))?;
-        downloaded += chunk.len() as u64;
-        // 1MB마다 알림 — 이벤트가 화면을 밀어내지 않도록
-        if downloaded - last_emit >= 1_048_576 {
-            last_emit = downloaded;
-            progress("downloading", downloaded, total);
-        }
-    }
-    file.flush().await.map_err(|e| format!("파일을 쓸 수 없습니다: {e}"))?;
-    drop(file);
-    progress("verifying", downloaded, total);
-
-    if let Some(expected) = expected_sha256 {
-        let actual = hex_lower(&hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected.trim()) {
-            let _ = std::fs::remove_file(&part);
-            return Err("내려받은 파일이 손상되었습니다(검증값 불일치). 다시 시도해 주세요.".to_string());
-        }
-    }
-
-    let _ = std::fs::remove_file(dest);
-    std::fs::rename(&part, dest).map_err(|e| format!("파일을 옮길 수 없습니다: {e}"))?;
-    Ok(())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Claude Code 배포 플랫폼 이름
-pub fn claude_platform() -> Result<&'static str, String> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Ok("win32-x64"),
-        ("windows", "aarch64") => Ok("win32-arm64"),
-        ("macos", "aarch64") => Ok("darwin-arm64"),
-        ("macos", "x86_64") => Ok("darwin-x64"),
-        (os, arch) => Err(format!("이 컴퓨터({os}/{arch})는 Claude 자동 설치를 지원하지 않습니다.")),
-    }
-}
-
-/// Codex 릴리스 파일 이름 (tar.gz 안에 실행 파일 하나가 들어 있다)
-pub fn codex_asset() -> Result<&'static str, String> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Ok("codex-x86_64-pc-windows-msvc.exe.tar.gz"),
-        ("windows", "aarch64") => Ok("codex-aarch64-pc-windows-msvc.exe.tar.gz"),
-        ("macos", "aarch64") => Ok("codex-aarch64-apple-darwin.tar.gz"),
-        ("macos", "x86_64") => Ok("codex-x86_64-apple-darwin.tar.gz"),
-        (os, arch) => Err(format!("이 컴퓨터({os}/{arch})는 ChatGPT 자동 설치를 지원하지 않습니다.")),
-    }
-}
-
-/// 공식 설치 스크립트(install.ps1 / install.sh)와 같은 순서:
-/// 최신 버전 확인 → 검증값 확인 → 내려받기 → 검증 → `claude install`
-async fn install_claude(progress: ProgressFn<'_>, root: &Path) -> Result<(), String> {
-    let platform = claude_platform()?;
-    let client = http_client()?;
-    progress("checking", 0, 0);
-
-    let version = client
-        .get(format!("{CLAUDE_DOWNLOAD_BASE}/latest"))
-        .send()
-        .await
-        .map_err(|e| format!("Claude 배포 서버에 연결할 수 없습니다. 인터넷 연결을 확인해 주세요. ({e})"))?
-        .text()
-        .await
-        .map_err(|e| format!("버전 정보를 읽을 수 없습니다: {e}"))?;
-    let version = version.trim().to_string();
-    // HTML 오류 페이지 같은 엉뚱한 내용을 걸러낸다
-    let valid = regex::Regex::new(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.\-]+)?$")
-        .map(|re| re.is_match(&version))
-        .unwrap_or(false);
-    if !valid {
-        return Err("Claude 버전 정보를 받지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string());
-    }
-
-    let manifest: serde_json::Value = client
-        .get(format!("{CLAUDE_DOWNLOAD_BASE}/{version}/manifest.json"))
-        .send()
-        .await
-        .map_err(|e| format!("설치 정보를 받을 수 없습니다: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("설치 정보를 해석할 수 없습니다: {e}"))?;
-    let entry = &manifest["platforms"][platform];
-    let checksum = entry["checksum"]
-        .as_str()
-        .ok_or_else(|| "설치 정보에 이 컴퓨터용 파일이 없습니다.".to_string())?
-        .to_string();
-    let binary = entry["binary"].as_str().unwrap_or(LocalAi::Claude.exe_name()).to_string();
-
-    let download_dir = root.join("downloads");
-    std::fs::create_dir_all(&download_dir).map_err(|e| format!("폴더를 만들 수 없습니다: {e}"))?;
-    let installer = download_dir.join(LocalAi::Claude.exe_name());
-    let url = format!("{CLAUDE_DOWNLOAD_BASE}/{version}/{platform}/{binary}");
-    download_file(progress, &client, &url, &installer, Some(&checksum)).await?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&installer, std::fs::Permissions::from_mode(0o755));
-    }
-
-    progress("installing", 0, 0);
-    let out = run_capture(&installer, &["install", "latest"], &download_dir, None, INSTALL_STEP_TIMEOUT).await;
-    let _ = std::fs::remove_file(&installer);
-    let out = out?;
-    if !out.success() {
-        return Err(format!(
-            "Claude 설치를 마치지 못했습니다: {}",
-            short_text(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 300)
-        ));
-    }
-    if find_exe(LocalAi::Claude, root).is_none() {
-        return Err("설치는 끝났지만 Claude 실행 파일을 찾지 못했습니다.".to_string());
-    }
-    Ok(())
-}
-
-/// GitHub 릴리스에서 이 파일의 내려받기 주소와 SHA-256을 얻는다
-async fn codex_release_info(client: &reqwest::Client, asset: &str) -> Option<(String, String)> {
-    let json: serde_json::Value = client
-        .get(CODEX_RELEASE_API)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    let found = json["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(asset))?;
-    let url = found["browser_download_url"].as_str()?.to_string();
-    let digest = found["digest"].as_str()?.strip_prefix("sha256:")?.to_string();
-    Some((url, digest))
-}
-
-/// tar.gz 안의 실행 파일 하나를 꺼낸다
-fn extract_single_binary(archive: &Path, dest: &Path) -> Result<(), String> {
-    let file = std::fs::File::open(archive).map_err(|e| format!("압축 파일을 열 수 없습니다: {e}"))?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    let entries = tar.entries().map_err(|e| format!("압축 파일을 읽을 수 없습니다: {e}"))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("압축 파일을 읽을 수 없습니다: {e}"))?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let is_codex = entry
-            .path()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().starts_with("codex")))
-            .unwrap_or(false);
-        if !is_codex {
-            continue;
-        }
-        let tmp = dest.with_extension("new");
-        let mut out = std::fs::File::create(&tmp).map_err(|e| format!("파일을 만들 수 없습니다: {e}"))?;
-        std::io::copy(&mut entry, &mut out)
-            .map_err(|e| format!("압축을 풀 수 없습니다 (디스크 공간을 확인해 주세요): {e}"))?;
-        drop(out);
-        let _ = std::fs::remove_file(dest);
-        std::fs::rename(&tmp, dest)
-            .map_err(|e| format!("실행 파일을 바꿀 수 없습니다 (사용 중인지 확인해 주세요): {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755));
-        }
-        return Ok(());
-    }
-    Err("압축 파일에서 실행 파일을 찾지 못했습니다.".to_string())
-}
-
-async fn install_codex(progress: ProgressFn<'_>, root: &Path) -> Result<(), String> {
-    let asset = codex_asset()?;
-    let client = http_client()?;
-    progress("checking", 0, 0);
-
-    // 검증값은 GitHub API에서 얻는다. 요청 한도에 걸려 못 얻으면 HTTPS 내려받기만으로 진행한다.
-    let (url, digest) = match codex_release_info(&client, asset).await {
-        Some((url, digest)) => (url, Some(digest)),
-        None => (format!("{CODEX_RELEASE_DOWNLOAD}/{asset}"), None),
+pub fn install_guide(kind: LocalAi) -> InstallGuide {
+    let os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
     };
-
-    let dir = root.join("codex");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("폴더를 만들 수 없습니다: {e}"))?;
-    let archive = dir.join("codex-download.tar.gz");
-    download_file(progress, &client, &url, &archive, digest.as_deref()).await?;
-
-    progress("installing", 0, 0);
-    let dest = dir.join(LocalAi::Codex.exe_name());
-    let archive_for_task = archive.clone();
-    let result = tokio::task::spawn_blocking(move || extract_single_binary(&archive_for_task, &dest))
-        .await
-        .map_err(|e| format!("압축을 푸는 중 오류가 발생했습니다: {e}"))?;
-    let _ = std::fs::remove_file(&archive);
-    result
-}
-
-/// 공식 배포처에서 내려받아 설치한다
-pub async fn install(kind: LocalAi, root: &Path, progress: ProgressFn<'_>) -> Result<(), String> {
-    match kind {
-        LocalAi::Claude => install_claude(progress, root).await,
-        LocalAi::Codex => install_codex(progress, root).await,
+    let (command, page_url) = match (kind, cfg!(windows)) {
+        (LocalAi::Claude, true) => (
+            "irm https://claude.ai/install.ps1 | iex",
+            "https://code.claude.com/docs/ko/setup",
+        ),
+        (LocalAi::Claude, false) => (
+            "curl -fsSL https://claude.ai/install.sh | bash",
+            "https://code.claude.com/docs/ko/setup",
+        ),
+        (LocalAi::Codex, true) => (
+            "powershell -ExecutionPolicy ByPass -c \"irm https://chatgpt.com/codex/install.ps1 | iex\"",
+            "https://developers.openai.com/codex/cli",
+        ),
+        (LocalAi::Codex, false) => (
+            "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            "https://developers.openai.com/codex/cli",
+        ),
+    };
+    InstallGuide {
+        provider: kind.id().to_string(),
+        os: os.to_string(),
+        command: command.to_string(),
+        page_url: page_url.to_string(),
     }
 }
 
@@ -1117,7 +897,7 @@ pub fn parse_codex_models(stdout: &str) -> Option<Vec<ModelOption>> {
 
 async fn codex_catalog(root: &Path) -> ModelCatalog {
     let mut catalog = codex_fallback_catalog();
-    let Some(exe) = find_exe(LocalAi::Codex, root) else { return catalog };
+    let Some(exe) = find_exe(LocalAi::Codex) else { return catalog };
     let Ok(out) = run_capture(&exe, &["debug", "models"], root, None, Duration::from_secs(40)).await else {
         return catalog;
     };
@@ -1138,23 +918,10 @@ pub async fn local_ai_status(app: AppHandle, provider: String) -> Result<LocalAi
     Ok(status_of(kind, &root).await)
 }
 
-/// 설치(또는 최신으로 다시 설치). 진행 상황은 `local-ai-progress` 이벤트로 알린다.
+/// 공식 설치 명령과 안내 페이지 주소
 #[tauri::command]
-pub async fn local_ai_install(app: AppHandle, provider: String) -> Result<LocalAiStatus, String> {
-    let kind = LocalAi::parse(&provider)?;
-    let root = local_ai_root(&app)?;
-
-    let flag = kind.install_flag();
-    if flag.swap(true, Ordering::SeqCst) {
-        return Err("이미 설치가 진행 중입니다.".to_string());
-    }
-    let progress = |stage: &str, downloaded: u64, total: u64| emit_progress(&app, kind, stage, downloaded, total);
-    let result = install(kind, &root, &progress).await;
-    flag.store(false, Ordering::SeqCst);
-    result?;
-
-    emit_progress(&app, kind, "done", 0, 0);
-    Ok(status_of(kind, &root).await)
+pub fn local_ai_install_guide(provider: String) -> Result<InstallGuide, String> {
+    Ok(install_guide(LocalAi::parse(&provider)?))
 }
 
 /// 로그인 창을 연다. 브라우저에서 로그인을 마치면 창은 스스로 닫힌다.
@@ -1163,7 +930,7 @@ pub async fn local_ai_install(app: AppHandle, provider: String) -> Result<LocalA
 pub async fn local_ai_login(app: AppHandle, provider: String) -> Result<(), String> {
     let kind = LocalAi::parse(&provider)?;
     let root = local_ai_root(&app)?;
-    let exe = find_exe(kind, &root)
+    let exe = find_exe(kind)
         .ok_or_else(|| format!("{}가 아직 설치되지 않았습니다.", kind.label()))?;
     let args: &[&str] = match kind {
         LocalAi::Claude => &["auth", "login"],
@@ -1205,7 +972,7 @@ pub async fn local_ai_login(app: AppHandle, provider: String) -> Result<(), Stri
 pub async fn local_ai_logout(app: AppHandle, provider: String) -> Result<LocalAiStatus, String> {
     let kind = LocalAi::parse(&provider)?;
     let root = local_ai_root(&app)?;
-    let exe = find_exe(kind, &root)
+    let exe = find_exe(kind)
         .ok_or_else(|| format!("{}가 설치되어 있지 않습니다.", kind.label()))?;
     let args: &[&str] = match kind {
         LocalAi::Claude => &["auth", "logout"],
@@ -1246,7 +1013,7 @@ pub async fn local_ai_test(
 ) -> Result<LocalAiTestResult, String> {
     let kind = LocalAi::parse(&provider)?;
     let root = local_ai_root(&app)?;
-    let exe = find_exe(kind, &root)
+    let exe = find_exe(kind)
         .ok_or_else(|| format!("{}가 아직 연결되지 않았습니다.", kind.label()))?;
 
     let started = std::time::Instant::now();

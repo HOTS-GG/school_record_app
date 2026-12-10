@@ -98,9 +98,9 @@ pub fn resolve_backend(conn: &rusqlite::Connection, app: &AppHandle) -> Result<B
 
     let kind = LocalAi::parse(&provider)?;
     let root = local_ai::local_ai_root(app)?;
-    let exe = local_ai::find_exe(kind, &root).ok_or_else(|| {
+    let exe = local_ai::find_exe(kind).ok_or_else(|| {
         format!(
-            "{}가 아직 연결되지 않았습니다. 설정 → AI 연결에서 [연결하기]를 눌러 주세요.",
+            "{}가 이 컴퓨터에 설치되어 있지 않습니다. 설정 → AI 연결의 설치 방법을 따라 설치해 주세요.",
             kind.label()
         )
     })?;
