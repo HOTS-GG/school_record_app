@@ -1,6 +1,6 @@
 [package]
 name = "school-record-app"
-version = "1.3.2"
+version = "1.4.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -32,6 +32,10 @@ pbkdf2 = { version = "0.12", features = ["hmac"] }
 sha2 = "0.10"
 rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+tokio = { version = "1", features = ["process", "time", "io-util", "fs", "macros"] }
+futures-util = "0.3"
+flate2 = "1"
+tar = "0.4"

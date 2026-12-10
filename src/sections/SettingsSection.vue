@@ -1,6 +1,8 @@
 ﻿<script setup>
 import { ref, computed, onMounted } from 'vue'
 import { Eye, EyeOff, Pencil, Trash2, Plus, Check, X, RotateCcw, Sun, Moon, Pipette, RefreshCw, ExternalLink, Download } from 'lucide-vue-next'
+import LocalAiCard from '../components/LocalAiCard.vue'
+import { useLocalAiStore, PROVIDER_INFO } from '../stores/localAi'
 import { useRouter } from 'vue-router'
 import { useAiStore, DEFAULT_MODEL, groupModelsByProvider } from '../stores/ai'
 import { useThemeStore, DEFAULT_ACCENT, computeAccentVars, hexToRgb } from '../stores/theme'
@@ -12,6 +14,19 @@ const themeStore = useThemeStore()
 const updater    = useUpdaterStore()
 const project    = useProjectStore()
 const router     = useRouter()
+const localAi    = useLocalAiStore()
+
+// ── AI 연결 방식 ──────────────────────────────────────
+const providerError = ref('')
+
+async function selectProvider(p) {
+  providerError.value = ''
+  try {
+    await localAi.setProvider(p)
+  } catch (e) {
+    providerError.value = String(e)
+  }
+}
 
 // ── 프로그램 업데이트 ──────────────────────────────────
 const updateStatusText = computed(() => {
@@ -103,6 +118,7 @@ onMounted(async () => {
   if (!updater.currentVersion) {
     updater.loadEnvironment().catch(e => console.error('[updater] 버전 정보 확인 실패:', e))
   }
+  localAi.loadProvider().catch(e => { providerError.value = String(e) })
   await Promise.all([loadKey(), loadModel(), loadPrompt(), loadSyncedModels(), loadGenBytes()])
   pickerColor.value = themeStore.accentHex
 })
@@ -281,14 +297,33 @@ function flash(target, msg) {
     <div class="settings-content">
       <h2 class="page-title">설정</h2>
 
-      <!-- ① API 키 카드 -->
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="card-title">OpenRouter API 키</span>
-            <span class="card-desc">키는 앱 전역 DB에 저장됩니다. 프로젝트와 무관하게 유지됩니다.</span>
+      <!-- AI 연결 방식: 세 가지를 나란히 놓고 하나를 고른다 -->
+      <div class="section-head">
+        <span class="section-title">AI 연결</span>
+        <span class="section-desc">세 가지 중 하나를 골라 쓰세요. 「사용 중」인 방식이 AI 생성 · 작성 도우미 · PDF 분석에 쓰입니다.</span>
+      </div>
+      <p v-if="providerError" class="msg-error">{{ providerError }}</p>
+
+      <div class="provider-grid">
+      <!-- ① OpenRouter (API 키) -->
+      <div class="card provider-card" :class="{ 'provider-card--active': localAi.provider === 'openrouter' }">
+        <div class="provider-head">
+          <span class="provider-mark">{{ PROVIDER_INFO.openrouter.mark }}</span>
+          <div class="card-title-group provider-title">
+            <span class="card-title">{{ PROVIDER_INFO.openrouter.name }}</span>
+            <span class="card-desc">{{ PROVIDER_INFO.openrouter.tagline }}</span>
           </div>
+          <button
+              class="provider-use"
+              :class="{ 'provider-use--on': localAi.provider === 'openrouter' }"
+              @click="selectProvider('openrouter')"
+          >
+            <Check v-if="localAi.provider === 'openrouter'" :size="13"/>
+            {{ localAi.provider === 'openrouter' ? '사용 중' : '이 방식 사용' }}
+          </button>
         </div>
+
+        <span class="sub-title">API 키 <span class="sub-desc">이 컴퓨터에만 저장됩니다</span></span>
 
         <div v-if="!savedKey" class="key-status key-status--empty">
           <span class="status-dot status-dot--empty"/>
@@ -352,16 +387,9 @@ function flash(target, msg) {
         <!-- 테스트/저장 결과 메시지 (입력창 닫힌 상태에서도 표시) -->
         <p v-if="keyError && keyMode === 'none'" class="msg-error">{{ keyError }}</p>
         <p v-if="keySuccess && keyMode === 'none'" class="msg-success">{{ keySuccess }}</p>
-      </div>
 
-      <!-- ② AI 모델 선택 카드 -->
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="card-title">AI 모델 선택</span>
-            <span class="card-desc">OpenRouter를 통해 사용할 모델을 선택합니다.</span>
-          </div>
-        </div>
+        <div class="card-divider"/>
+        <span class="sub-title">모델</span>
 
         <!-- 동기화 상태 바 -->
         <div class="sync-bar">
@@ -400,7 +428,17 @@ function flash(target, msg) {
         <p v-if="modelSuccess" class="msg-success">{{ modelSuccess }}</p>
       </div>
 
-      <!-- ②-1 기본 작성 바이트 수 카드 -->
+      <!-- ② Claude / ③ ChatGPT (구독 로그인) -->
+      <LocalAiCard provider="claude" :active="localAi.provider === 'claude'" @select="selectProvider('claude')"/>
+      <LocalAiCard provider="codex" :active="localAi.provider === 'codex'" @select="selectProvider('codex')"/>
+      </div>
+
+      <div class="section-head">
+        <span class="section-title">작성 · 화면</span>
+      </div>
+
+      <div class="lower-grid">
+      <!-- 기본 작성 바이트 수 카드 -->
       <div class="card">
         <div class="card-header">
           <div class="card-title-group">
@@ -431,8 +469,8 @@ function flash(target, msg) {
         <p v-if="genBytesSuccess" class="msg-success">{{ genBytesSuccess }}</p>
       </div>
 
-      <!-- ③ 역할 프롬프트 카드 -->
-      <div class="card">
+      <!-- 역할 프롬프트 카드 (오른쪽 열 전체) -->
+      <div class="card card--prompt">
         <div class="card-header">
           <div class="card-title-group">
             <span class="card-title">역할 프롬프트 (시스템 프롬프트)</span>
@@ -575,6 +613,7 @@ function flash(target, msg) {
 
         <p v-if="updater.status === 'error'" class="msg-error">{{ updater.error }}</p>
       </div>
+      </div>
     </div>
   </div>
 </template>
@@ -589,10 +628,105 @@ function flash(target, msg) {
 }
 
 .settings-content {
-  max-width: 720px;
+  max-width: 1560px;
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+
+/* 구역 머리 */
+.section-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 4px;
+}
+
+.section-title { font-size: 15px; font-weight: 700; color: var(--tx-2); }
+.section-desc  { font-size: 13px; color: var(--tx-4); }
+
+/* AI 연결 방식 — 넓은 화면에서는 3열, 좁아지면 저절로 줄어든다 */
+.provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+.provider-card {
+  min-width: 0;
+  border-radius: 14px;
+  padding: 22px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.provider-card--active {
+  border-color: var(--accent-hex);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.14);
+}
+
+.provider-head { display: flex; align-items: center; gap: 12px; }
+.provider-title { flex: 1; min-width: 0; gap: 2px; }
+
+.provider-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 11px;
+  background-color: #6467f2;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.provider-use {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 7px 12px;
+  border: 1px solid var(--bd-2);
+  border-radius: 999px;
+  background: none;
+  color: var(--tx-3);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.provider-use:hover { background-color: var(--bg-hover); color: var(--tx-1); }
+
+.provider-use--on,
+.provider-use--on:hover {
+  border-color: var(--accent-hex);
+  background-color: var(--accent-hex);
+  color: #fff;
+}
+
+.sub-title { font-size: 12.5px; font-weight: 700; color: var(--tx-3); letter-spacing: 0.02em; }
+.sub-desc  { margin-left: 6px; font-weight: 400; color: var(--tx-4); letter-spacing: 0; }
+.card-divider { height: 1px; background-color: var(--bd-1); }
+
+/* 아래 구역 — 왼쪽에 짧은 카드들, 오른쪽에 긴 역할 프롬프트 */
+.lower-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: auto auto auto 1fr;
+  gap: 20px;
+  align-items: start;
+}
+
+.lower-grid > .card { grid-column: 1; min-width: 0; }
+.lower-grid > .card--prompt { grid-column: 2; grid-row: 1 / span 4; }
+
+@media (max-width: 1180px) {
+  .lower-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .lower-grid > .card--prompt { grid-column: 1; grid-row: auto; }
 }
 
 .page-title {

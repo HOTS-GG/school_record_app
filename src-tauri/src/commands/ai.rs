@@ -3,11 +3,10 @@ use crate::types::CellPdfNote;
 use base64::Engine;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, State};
 
-const DEFAULT_MODEL: &str = "anthropic/claude-haiku-4-5";
-const APP_REFERER: &str = "https://github.com/school-record-app";
-const APP_TITLE: &str = "School Record App";
+use super::ai_backend::{chat, resolve_backend, Backend, ChatMsg, APP_REFERER, APP_TITLE};
+use super::local_ai::{self, LocalAi};
 
 const DEFAULT_SYSTEM_PROMPT: &str = r#"# 0. 지침 우선순위
 
@@ -159,25 +158,16 @@ pub async fn ai_writing_assist(
     selected_text: Option<String>,
     area_name: Option<String>,
     activity_name: Option<String>,
+    app: AppHandle,
     global: State<'_, GlobalConfigState>,
 ) -> Result<AiAssistResult, String> {
     if messages.is_empty() {
         return Err("보낼 메시지가 없습니다.".to_string());
     }
 
-    let (api_key, model) = {
+    let backend = {
         let gcfg = global.0.lock().unwrap();
-        let key = read_global_str(&gcfg, "claude_api_key")?
-            .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                "API 키가 설정되지 않았습니다. 설정(Settings)에서 OpenRouter API 키를 입력해주세요."
-                    .to_string()
-            })?;
-        let m = read_global_str(&gcfg, "ai_model")?
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-        (key, m)
+        resolve_backend(&gcfg, &app)?
     };
 
     // 작성 맥락(영역·활동)과 선택 문장을 시스템 메시지에 덧붙인다
@@ -214,40 +204,19 @@ pub async fn ai_writing_assist(
         .rev()
         .collect();
 
-    let mut api_messages = vec![serde_json::json!({ "role": "system", "content": system })];
-    for m in recent {
-        api_messages.push(serde_json::json!({ "role": m.role, "content": m.content }));
-    }
+    let chat_messages: Vec<ChatMsg> = recent
+        .into_iter()
+        .map(|m| ChatMsg { role: m.role.clone(), content: m.content.clone() })
+        .collect();
 
-    let client = reqwest::Client::new();
-    let body = serde_json::json!({ "model": model, "messages": api_messages });
-
-    let resp = client
-        .post("https://openrouter.ai/api/v1/chat/completions")
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .header("HTTP-Referer", APP_REFERER)
-        .header("X-Title", APP_TITLE)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("API 요청 실패: {e}"))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("API 오류 {status}: {text}"));
-    }
-
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let text = extract_response_text(&json)?;
+    let out = chat(&backend, &system, &chat_messages).await?;
 
     Ok(AiAssistResult {
-        text,
-        model: json["model"].as_str().unwrap_or(&model).to_string(),
-        prompt_tokens: json["usage"]["prompt_tokens"].as_i64().unwrap_or(0),
-        completion_tokens: json["usage"]["completion_tokens"].as_i64().unwrap_or(0),
-        total_tokens: json["usage"]["total_tokens"].as_i64().unwrap_or(0),
+        text: out.text,
+        model: out.model,
+        prompt_tokens: out.prompt_tokens,
+        completion_tokens: out.completion_tokens,
+        total_tokens: out.total_tokens,
     })
 }
 
@@ -343,20 +312,14 @@ pub async fn ai_generate_record(
     include_pdf: Option<bool>,
     student_behavior: Option<String>,
     requirements: Option<String>,
+    app: AppHandle,
     state: State<'_, DbState>,
     global: State<'_, GlobalConfigState>,
 ) -> Result<AiGenerateResult, String> {
-    let (api_key, model, system_prompt, pdf_summary) = {
+    let (backend, system_prompt, pdf_summary) = {
         let gcfg = global.0.lock().unwrap();
 
-        let api_key = read_global_str(&gcfg, "claude_api_key")?
-            .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "API 키가 설정되지 않았습니다. 설정(Settings)에서 OpenRouter API 키를 입력해주세요.".to_string())?;
-
-        let model = read_global_str(&gcfg, "ai_model")?
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let backend = resolve_backend(&gcfg, &app)?;
 
         // 전역 → 영역 → 활동 순서로 프롬프트 적층
         let global_prompt = read_global_str(&gcfg, "ai_system_prompt")?
@@ -425,7 +388,7 @@ pub async fn ai_generate_record(
         layers.push(OUTPUT_FORMAT.to_string());
         let system_prompt = layers.join("\n\n");
 
-        (api_key, model, system_prompt, pdf_summary)
+        (backend, system_prompt, pdf_summary)
     };
 
     let byte_info = match byte_limit {
@@ -474,15 +437,10 @@ pub async fn ai_generate_record(
 
     user_message.push_str(&format!("\n\n{byte_info}"));
 
-    let client = reqwest::Client::new();
-
     // 대화 이력 — 초과 시 축약 재요청에 사용
-    let mut messages = vec![
-        serde_json::json!({ "role": "system", "content": system_prompt }),
-        serde_json::json!({ "role": "user",   "content": user_message }),
-    ];
+    let mut messages = vec![ChatMsg::user(user_message.clone())];
 
-    let mut used_model = model.clone();
+    let mut used_model = String::new();
     let mut prompt_tokens: i64 = 0;
     let mut completion_tokens: i64 = 0;
     let mut total_tokens: i64 = 0;
@@ -490,33 +448,13 @@ pub async fn ai_generate_record(
 
     // 최초 1회 + 바이트 초과 시 축약 재요청 최대 2회
     for attempt in 0..3 {
-        let body = serde_json::json!({ "model": model, "messages": messages });
+        let out = chat(&backend, &system_prompt, &messages).await?;
 
-        let resp = client
-            .post("https://openrouter.ai/api/v1/chat/completions")
-            .header("Authorization", format!("Bearer {api_key}"))
-            .header("Content-Type", "application/json")
-            .header("HTTP-Referer", APP_REFERER)
-            .header("X-Title", APP_TITLE)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("API 요청 실패: {e}"))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(format!("API 오류 {status}: {err_text}"));
-        }
-
-        let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-
-        text = extract_response_text(&json)?;
-
-        used_model = json["model"].as_str().unwrap_or(&model).to_string();
-        prompt_tokens     += json["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
-        completion_tokens += json["usage"]["completion_tokens"].as_i64().unwrap_or(0);
-        total_tokens      += json["usage"]["total_tokens"].as_i64().unwrap_or(0);
+        text = out.text;
+        used_model = out.model;
+        prompt_tokens     += out.prompt_tokens;
+        completion_tokens += out.completion_tokens;
+        total_tokens      += out.total_tokens;
 
         // 바이트 제한 검증 — 초과 시 축약 재요청
         let Some(limit) = byte_limit else { break };
@@ -526,15 +464,12 @@ pub async fn ai_generate_record(
         }
 
         let target_chars = (limit as f64 * 0.88 / 2.6).floor() as i64;
-        messages.push(serde_json::json!({ "role": "assistant", "content": text.clone() }));
-        messages.push(serde_json::json!({
-            "role": "user",
-            "content": format!(
-                "방금 작성한 내용은 {bytes} bytes로 제한({limit} bytes)을 초과했습니다. \
-                핵심 내용은 유지하되 덜 중요한 수식어와 문장을 줄여 공백 포함 한글 기준 약 {target_chars}자 이내로 다시 작성해주세요. \
-                다른 설명 없이 수정된 생활기록부 문장만 출력하세요."
-            )
-        }));
+        messages.push(ChatMsg::assistant(text.clone()));
+        messages.push(ChatMsg::user(format!(
+            "방금 작성한 내용은 {bytes} bytes로 제한({limit} bytes)을 초과했습니다. \
+            핵심 내용은 유지하되 덜 중요한 수식어와 문장을 줄여 공백 포함 한글 기준 약 {target_chars}자 이내로 다시 작성해주세요. \
+            다른 설명 없이 수정된 생활기록부 문장만 출력하세요."
+        )));
     }
 
     Ok(AiGenerateResult {
@@ -718,17 +653,24 @@ async fn call_openrouter_auth(key: String) -> Result<String, String> {
 
 // ── PDF 분석 커맨드 ───────────────────────────────────────────
 
+const PDF_SUMMARY_INSTRUCTION: &str = "이 PDF 파일의 내용을 분석하여 학생의 활동 특성과 주요 내용을 요약해주세요. 주요 활동 내용, 성과, 특이사항을 포함하여 3~5문장으로 간결하게 한국어로 작성해주세요.";
+
+/// 화면·DB에 남길 파일 이름
+fn pdf_display_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document.pdf")
+        .to_string()
+}
+
 /// PDF 파일 1개를 AI로 분석하여 요약 텍스트 반환 (내부 헬퍼)
 async fn analyze_one_pdf(
     api_key: &str,
     model: &str,
     path: &str,
 ) -> Result<(String, String), String> {
-    let name = std::path::Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("document.pdf")
-        .to_string();
+    let name = pdf_display_name(path);
     let bytes = std::fs::read(path)
         .map_err(|e| format!("PDF 파일 읽기 실패 ({name}): {e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -747,7 +689,7 @@ async fn analyze_one_pdf(
                 "content": [
                     {
                         "type": "text",
-                        "text": "이 PDF 파일의 내용을 분석하여 학생의 활동 특성과 주요 내용을 요약해주세요. 주요 활동 내용, 성과, 특이사항을 포함하여 3~5문장으로 간결하게 한국어로 작성해주세요."
+                        "text": PDF_SUMMARY_INSTRUCTION
                     },
                     {
                         "type": "file",
@@ -791,6 +733,7 @@ pub async fn analyze_cell_pdf(
     activity_id: i64,
     student_id: i64,
     file_paths: Vec<String>,
+    app: AppHandle,
     state: State<'_, DbState>,
     global: State<'_, GlobalConfigState>,
 ) -> Result<Vec<CellPdfNote>, String> {
@@ -798,22 +741,37 @@ pub async fn analyze_cell_pdf(
         return Err("선택된 PDF 파일이 없습니다.".to_string());
     }
 
-    let (api_key, model) = {
+    let backend = {
         let gcfg = global.0.lock().unwrap();
-        let key = read_global_str(&gcfg, "claude_api_key")?
-            .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "API 키가 설정되지 않았습니다.".to_string())?;
-        let m = read_global_str(&gcfg, "ai_model")?
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-        (key, m)
+        resolve_backend(&gcfg, &app)?
     };
 
     let mut saved: Vec<CellPdfNote> = Vec::with_capacity(file_paths.len());
 
     for path in &file_paths {
-        let (name, summary) = analyze_one_pdf(&api_key, &model, path).await?;
+        let (name, summary) = match &backend {
+            Backend::OpenRouter { api_key, model } => analyze_one_pdf(api_key, model, path).await?,
+            Backend::Local { kind: LocalAi::Claude, exe, root, model, effort } => {
+                let name = pdf_display_name(path);
+                let out = local_ai::summarize_pdf_with_claude(
+                    exe,
+                    root,
+                    model,
+                    effort,
+                    std::path::Path::new(path),
+                    PDF_SUMMARY_INSTRUCTION,
+                )
+                .await
+                .map_err(|e| format!("{e} ({name})"))?;
+                (name, out.text)
+            }
+            Backend::Local { kind, .. } => {
+                return Err(format!(
+                    "{} 연결에서는 PDF를 직접 읽을 수 없습니다. PDF 분석을 할 때는 설정 → AI 연결에서 Claude 또는 OpenRouter를 선택해 주세요.",
+                    kind.label()
+                ));
+            }
+        };
 
         let guard = state.0.lock().unwrap();
         let conn = guard.as_ref().ok_or_else(|| "DB가 열려있지 않습니다.".to_string())?;

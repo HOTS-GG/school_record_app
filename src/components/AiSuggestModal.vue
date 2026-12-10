@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { Sparkles, RefreshCw, Check, Eye, EyeOff, Brain, FileText, FileSearch } from 'lucide-vue-next'
 import { useAiStore, AI_MODELS, DEFAULT_MODEL } from '../stores/ai'
+import { useLocalAiStore } from '../stores/localAi'
 import BaseModal from './BaseModal.vue'
 
 const props = defineProps({
@@ -20,6 +21,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'accept'])
 
 const aiStore = useAiStore()
+const localAi = useLocalAiStore()
 
 const step = ref('loading') // 'loading' | 'api-key' | 'form' | 'generating' | 'result' | 'error' | 'blocked'
 const apiKeyInput  = ref('')
@@ -66,12 +68,19 @@ const behaviorSummary = computed(() => {
 const hasBehavior = computed(() => !!props.studentBehavior && behaviorSummary.value !== null)
 
 onMounted(async () => {
-  const modelValue = (await aiStore.getModel()) || DEFAULT_MODEL
-  const found = AI_MODELS.find(m => m.value === modelValue)
-  selectedModelLabel.value = found ? found.label : modelValue
+  // 연결 방식에 따라 준비 상태를 본다 — API 키는 OpenRouter를 쓸 때만 필요하다
+  const active = await localAi.describeActive()
+  if (active.provider === 'openrouter') {
+    const modelValue = (await aiStore.getModel()) || DEFAULT_MODEL
+    const found = AI_MODELS.find(m => m.value === modelValue)
+    selectedModelLabel.value = found ? found.label : modelValue
 
-  const key = await aiStore.getApiKey()
-  step.value = key ? 'form' : 'api-key'
+    const key = await aiStore.getApiKey()
+    step.value = key ? 'form' : 'api-key'
+  } else {
+    selectedModelLabel.value = `${active.name} · ${active.model === 'default' ? '기본 모델' : active.model}`
+    step.value = 'form'
+  }
 
   // 이 셀의 PDF 분석 노트 목록 조회
   try {

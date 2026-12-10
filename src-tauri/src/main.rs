@@ -131,6 +131,13 @@ fn main() {
             delete_global_config,
             check_and_update_app_version,
             get_install_kind,
+            // 로컬 AI (Claude / ChatGPT 구독 로그인)
+            local_ai_status,
+            local_ai_install,
+            local_ai_login,
+            local_ai_logout,
+            local_ai_models,
+            local_ai_test,
             // 암호화
             get_encryption_status,
             unlock_encryption,

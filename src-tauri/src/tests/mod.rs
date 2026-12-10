@@ -16,6 +16,7 @@ pub mod synonym_tests;
 pub mod crypto_tests;
 pub mod crypto_cmd_tests;
 pub mod updater_tests;
+pub mod local_ai_tests;
 pub mod ai_response_tests;
 
 /// 테스트에서 백업 경로가 필요한 경우 사용. 임시 파일을 생성하고 DbPathState를 반환한다.
